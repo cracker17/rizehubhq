@@ -10,6 +10,9 @@ import { search } from './queries';
 import { clientCheck, issueCode, register, revoke, token, type OAuthDeps } from './oauth/server';
 import { handleMcpPost, MCP_MAX_BODY } from './mcp/server';
 import { createProjectOp, updateMemoryOp, WriteError, type NewProject } from './write/vault';
+import { deviceReport, setupScript } from './setup/devices';
+import { joinWithInvite, peekInvite } from './people';
+import { handleSync } from './sync/hqsync';
 
 export const MAX_BODY_BYTES = 1024 * 1024;
 export { DEFAULT_SEARCH_KINDS } from './queries';
@@ -40,6 +43,10 @@ export interface ApiDeps {
   vaultDir: string;
   /** extra https redirect hosts for OAuth clients (BRAIN_OAUTH_REDIRECT_HOSTS) */
   redirectHosts: readonly string[];
+  /** public HQ origin the installer reports to (BRAIN_PUBLIC_URL) */
+  publicUrl?: string;
+  /** vault remote (the installer clones its HTTPS form) */
+  repoUrl?: string;
 }
 
 type Result = [number, unknown];
@@ -152,6 +159,31 @@ async function route(d: ApiDeps, req: http.IncomingMessage, url: URL, res: http.
       if (e instanceof WriteError) return [400, { error: e.message }];
       throw e;
     }
+  }
+  // P1 device setup: the dashboard forwards /setup/<code> (installer script) and /api/brain/device (step reports).
+  const setup = { store: d.store, publicUrl: d.publicUrl || 'https://hq.rizehub.ph', repoUrl: d.repoUrl ?? '', log: d.log };
+  if (req.method === 'GET' && p === '/setup/script') return [200, { script: await setupScript(setup, (q.get('code') ?? '').toLowerCase()) }];
+  if (req.method === 'POST' && p === '/device/report') {
+    let b: Record<string, unknown>;
+    try { b = JSON.parse((await readRaw(req, 16 * 1024)).toString('utf8') || '{}'); } catch { return [400, { error: 'invalid JSON' }]; }
+    return deviceReport(setup, header(req, 'x-device-authorization'), b && typeof b === 'object' ? b : {});
+  }
+  // P3 HQ Sync for team members' PCs (the dashboard's public /api/brain/sync/<action> forwards here).
+  const sm = /^\/sync\/(manifest|file|upload)$/.exec(p);
+  if (req.method === 'POST' && sm) {
+    let b: Record<string, unknown>;
+    try { b = JSON.parse((await readRaw(req, 700 * 1024)).toString('utf8') || '{}'); } catch { return [400, { error: 'invalid JSON' }]; }
+    return handleSync({ store: d.store, service: d.service, vaultDir: d.vaultDir, log: d.log }, sm[1]!, b && typeof b === 'object' ? b : {});
+  }
+  // P2 join flow (the dashboard's public /join/<code> page calls these server-side).
+  if (req.method === 'GET' && p === '/people/invite') {
+    const inv = await peekInvite(d.store, (q.get('code') ?? '').toLowerCase());
+    return inv ? [200, { name: inv.name, email: inv.email, role: inv.role, projects: inv.projects }] : [404, { error: 'This invite has expired or was already used.' }];
+  }
+  if (req.method === 'POST' && p === '/people/join') {
+    let b: Record<string, unknown>;
+    try { b = JSON.parse((await readRaw(req, 8 * 1024)).toString('utf8') || '{}'); } catch { return [400, { error: 'invalid JSON' }]; }
+    return joinWithInvite(d.store, String(b.code ?? '').toLowerCase(), String(b.password ?? ''), d.log);
   }
   if (req.method === 'POST' && p === '/reindex') {
     const report = await d.service.sync({ reason: 'reindex', actor: 'brain-service', full: q.get('full') === '1' });

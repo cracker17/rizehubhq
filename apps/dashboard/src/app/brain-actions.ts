@@ -6,7 +6,8 @@ import { createSupabaseServer } from '@/lib/supabase/server';
 import { supabaseEnv } from '@/lib/env';
 import { callBrain } from '@/lib/brainCall';
 import { nextStepLines, parseMarkdown, stripFrontmatter, type BrainHit } from '@/lib/brainView';
-import { demoBundle, demoProjects } from '@/lib/data/brainDemo';
+import { demoBundle, demoDevices, demoProjects } from '@/lib/data/brainDemo';
+import type { BrainDevice } from '@/lib/brainDevices';
 
 export type BrainResult<T = object> = ({ ok: true } & T) | { ok: false; error: string };
 type Db = NonNullable<Awaited<ReturnType<typeof createSupabaseServer>>>;
@@ -101,5 +102,120 @@ export async function revokeBrainConnectionAction(familyId: unknown): Promise<Br
   if (ceo.demo) return { ok: false, error: DEMO };
   const { error } = await ceo.db.rpc('brain_revoke_connection', { p_family_id: familyId });
   if (error) return { ok: false, error: /permission|42501/i.test(error.message) ? 'This account is not allowed to do that.' : error.message };
+  return { ok: true };
+}
+
+// ---------- P1 devices: "Set up a computer" ----------
+
+const friendly = (msg: string) => /permission|42501/i.test(msg) ? 'This account is not allowed to do that.'
+  : /brain_device|does not exist|42883|PGRST202/i.test(msg) ? 'Devices are not switched on yet: apply migration 20261111010000_brain_devices.sql.'
+  : msg;
+
+/** New device + one-time setup link (PC) or a Claude-only device to watch for its first connection. */
+export async function createBrainDeviceAction(input: unknown): Promise<BrainResult<{ device: BrainDevice; code: string | null }>> {
+  const b = (input && typeof input === 'object' ? input : {}) as Record<string, unknown>;
+  const name = text(b.name, 60);
+  const kind = b.kind === 'claude' ? 'claude' : 'pc';
+  if (!name) return { ok: false, error: 'Give the device a name, like "Office PC".' };
+  const ceo = await requireCeo();
+  if ('error' in ceo) return { ok: false, error: ceo.error };
+  if (ceo.demo) {
+    const d = demoDevices().find((x) => x.kind === kind)!;
+    return { ok: true, device: { ...d, id: `demo-${Date.now()}`, name, created_at: new Date().toISOString(), checklist: {}, info: {}, roundtrip: {}, ready_at: null, setup_used_at: null, setup_expires_at: new Date(Date.now() + 30 * 60_000).toISOString(), tested_at: null, connected_at: null }, code: kind === 'pc' ? '0123456789abcdef0123' : null };
+  }
+  // P3: a computer for an invited person (track member, HQ Sync) or for the owner (track owner, git vault)
+  const person = typeof b.person === 'string' && ID.test(b.person) ? b.person : null;
+  const { data, error } = person
+    ? await ceo.db.rpc('brain_device_create_for', { p_name: name, p_kind: kind, p_person: person })
+    : await ceo.db.rpc('brain_device_create', { p_name: name, p_kind: kind, p_owner_label: 'Julev', p_track: 'owner' });
+  if (error) return { ok: false, error: friendly(error.message) };
+  const { code, ...device } = data as BrainDevice & { code: string | null };
+  return { ok: true, device: device as BrainDevice, code };
+}
+
+/** The wizard polls this every few seconds while a device is being set up. */
+export async function brainDeviceStatusAction(id: unknown): Promise<BrainResult<{ device: BrainDevice | null }>> {
+  if (typeof id !== 'string' || !(ID.test(id) || id.startsWith('demo-'))) return { ok: false, error: 'Unknown device.' };
+  const ceo = await requireCeo();
+  if ('error' in ceo) return { ok: false, error: ceo.error };
+  if (ceo.demo) return { ok: true, device: null };
+  const { data, error } = await ceo.db.rpc('brain_device_get', { p_id: id });
+  if (error) return { ok: false, error: friendly(error.message) };
+  return { ok: true, device: (data as BrainDevice | null) ?? null };
+}
+
+/** A fresh 30-minute link for a PC whose link expired or whose setup stopped. */
+export async function newBrainDeviceLinkAction(id: unknown): Promise<BrainResult<{ device: BrainDevice; code: string }>> {
+  if (typeof id !== 'string' || !ID.test(id)) return { ok: false, error: 'Unknown device.' };
+  const ceo = await requireCeo();
+  if ('error' in ceo) return { ok: false, error: ceo.error };
+  if (ceo.demo) return { ok: false, error: DEMO };
+  const { data, error } = await ceo.db.rpc('brain_device_new_link', { p_id: id });
+  if (error) return { ok: false, error: friendly(error.message) };
+  const { code, ...device } = data as BrainDevice & { code: string };
+  return { ok: true, device: device as BrainDevice, code };
+}
+
+// ---------- P2 people + project access ----------
+
+const ROLES = new Set(['admin', 'member', 'viewer']);
+const EMAIL = /^[^@\s]+@[^@\s]+\.[^@\s]+$/;
+const cleanGrants = (v: unknown) => (Array.isArray(v) ? v : []).slice(0, 200).flatMap((g) => {
+  const o = (g && typeof g === 'object' ? g : {}) as Record<string, unknown>;
+  const slug = typeof o.slug === 'string' && SLUG.test(o.slug) ? o.slug : null;
+  if (!slug || (o.access !== 'read' && o.access !== 'write')) return [];
+  const exp = typeof o.expires_at === 'string' && /^\d{4}-\d{2}-\d{2}$/.test(o.expires_at) ? o.expires_at : null;
+  return [{ slug, access: o.access, transcripts: o.transcripts === true, expires_at: exp }];
+});
+const peopleError = (msg: string) => /brain_person|brain_people|does not exist|42883|PGRST202/i.test(msg)
+  ? 'People are not switched on yet: apply migration 20261111020000_brain_people.sql.' : friendly(msg);
+
+/** Invite (or re-invite) a person with their projects. Returns the one-time join code (shown once). */
+export async function inviteBrainPersonAction(input: unknown): Promise<BrainResult<{ id: string; code: string | null }>> {
+  const b = (input && typeof input === 'object' ? input : {}) as Record<string, unknown>;
+  const email = text(b.email, 200).toLowerCase();
+  const name = text(b.name, 80);
+  const role = typeof b.role === 'string' && ROLES.has(b.role) ? b.role : 'member';
+  if (!name) return { ok: false, error: 'Add their name.' };
+  if (!EMAIL.test(email)) return { ok: false, error: 'That e-mail address does not look right.' };
+  const ceo = await requireCeo();
+  if ('error' in ceo) return { ok: false, error: ceo.error };
+  if (ceo.demo) return { ok: true, id: `demo-${Date.now()}`, code: '0123456789abcdef0123456789abcdef01234567' };
+  const { data, error } = await ceo.db.rpc('brain_person_invite', { p: { email, name, title: text(b.title, 80), role, grants: cleanGrants(b.grants) } });
+  if (error) return { ok: false, error: peopleError(error.message) };
+  return { ok: true, ...(data as { id: string; code: string | null }) };
+}
+
+/** Save role + project access from the person screen. Takes effect on the connector at once. */
+export async function updateBrainPersonAction(id: unknown, input: unknown): Promise<BrainResult> {
+  if (typeof id !== 'string' || !ID.test(id)) return { ok: false, error: 'Unknown person.' };
+  const b = (input && typeof input === 'object' ? input : {}) as Record<string, unknown>;
+  const role = typeof b.role === 'string' && ROLES.has(b.role) ? b.role : undefined;
+  const ceo = await requireCeo();
+  if ('error' in ceo) return { ok: false, error: ceo.error };
+  if (ceo.demo) return { ok: false, error: DEMO };
+  const { error } = await ceo.db.rpc('brain_person_update', { p_person: id, p: { ...(role ? { role } : {}), grants: cleanGrants(b.grants) } });
+  if (error) return { ok: false, error: peopleError(error.message) };
+  return { ok: true };
+}
+
+/** Disable (connections stop at once) or enable again. */
+export async function setBrainPersonDisabledAction(id: unknown, disabled: unknown): Promise<BrainResult> {
+  if (typeof id !== 'string' || !ID.test(id)) return { ok: false, error: 'Unknown person.' };
+  const ceo = await requireCeo();
+  if ('error' in ceo) return { ok: false, error: ceo.error };
+  if (ceo.demo) return { ok: false, error: DEMO };
+  const { error } = await ceo.db.rpc('brain_person_disable', { p_person: id, p_disabled: disabled === true });
+  if (error) return { ok: false, error: peopleError(error.message) };
+  return { ok: true };
+}
+
+export async function revokeBrainDeviceAction(id: unknown): Promise<BrainResult> {
+  if (typeof id !== 'string' || !ID.test(id)) return { ok: false, error: 'Unknown device.' };
+  const ceo = await requireCeo();
+  if ('error' in ceo) return { ok: false, error: ceo.error };
+  if (ceo.demo) return { ok: false, error: DEMO };
+  const { error } = await ceo.db.rpc('brain_device_revoke', { p_id: id });
+  if (error) return { ok: false, error: friendly(error.message) };
   return { ok: true };
 }
